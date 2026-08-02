@@ -1,0 +1,298 @@
+# =============================================================================
+# Stage 2: GRAM ANCHORING (paper-faithful)
+# =============================================================================
+# This config CONTINUES a converged Stage-1 pretrain (ssl_pretrain.yaml)
+# and adds the Gram loss to repair/stabilize dense (patch) features that drift
+# during long ViT SSL training. It is NOT meant to be run from scratch.
+#
+# Paper-faithful setup (like dinov3_vit7b16_gram_anchor.yaml):
+#   - gram.ema_teacher: false  -> a SEPARATE, FROZEN Gram teacher backbone,
+#     loaded from a clean Stage-1 checkpoint (gram.ckpt). This is a fixed, clean
+#     anchor, not the live (drifting) EMA teacher.
+#   - The Gram teacher runs at HIGHER resolution than the student
+#     (crops.gram_teacher_crops_size > crops.global_crops_size). Its patch
+#     features are bicubically downsampled to the student grid before the Gram
+#     MSE. The student's own resolution is UNCHANGED (that is Stage 3's job).
+#   The data pipeline now emits gram-teacher crops that share each global crop's
+#   exact field of view + orientation (DataAugmentationDINO3d, gram path).
+#
+# Prerequisites (read before launching):
+#   A Stage-1 *teacher* checkpoint (.pth holding {"teacher": {backbone.*, ...}}),
+#   e.g. work_dir/<stage1>/checkpoint_<ITER>.pth (NOT the ckpt/<iter>/ DCP dir).
+#   Point BOTH at it:
+#     - student.resume_from_teacher_chkpt  -> initializes student + EMA teacher
+#     - gram.ckpt                          -> initializes the frozen Gram teacher
+#
+# Memory: this stage holds THREE ViT-L backbones (student + EMA teacher + Gram
+#   teacher) and runs the Gram teacher on larger crops. Start with a small
+#   batch_size_per_gpu and raise it if it fits. The Gram-teacher forward is
+#   under no_grad (no activation graph), but its attention is O(tokens^2).
+#
+# Launch (fresh output dir, so it does NOT resume Stage-1's ckpt/):
+#   python tools/run.py pretrain --config dinov3/configs/ssl_gram_anchor.yaml \
+#       --out work_dir/gram_anchor --gpus 0,1 -- \
+#       student.resume_from_teacher_chkpt=<PATH/TO/STAGE1>/checkpoint_<ITER>.pth \
+#       gram.ckpt=<PATH/TO/STAGE1>/checkpoint_<ITER>.pth
+#
+# Lighter alternative: set gram.ema_teacher=true, gram.ckpt=null,
+#   crops.gram_teacher_crops_size=null -> anchors to the live EMA teacher at the
+#   student's resolution (no extra backbone/crops, weaker anchor).
+# =============================================================================
+
+MODEL:
+  META_ARCHITECTURE: SSLMetaArch
+  DEVICE: cuda
+  WEIGHTS: ""
+  DTYPE: float32
+
+compute_precision:
+  param_dtype: bf16
+  reduce_dtype: fp32
+  sharding_strategy: SHARD_GRAD_OP
+
+wandb:
+  enabled: true           # log this run to Weights & Biases
+  project: 3Ddinov3       # wandb project name
+  entity: null            # set to your wandb team/user, or leave null for your default account
+  name: null              # null -> derived from train.output_dir basename (e.g. "gram_anchor")
+  tags: []
+  mode: online            # set to "offline" to log locally without network, "disabled" to turn off
+
+dino:
+  loss_weight: 1.0
+  global_ignore_diagonal: true
+  head_n_prototypes: 65536
+  head_bottleneck_dim: 256
+  head_norm_last_layer: true
+  head_nlayers: 3
+  head_hidden_dim: 2048
+  student_temp: 0.1
+  center_momentum: 0.9
+  koleo_loss_weight: 0.1
+  koleo_loss_distributed: true
+  koleo_topk: 1
+  koleo_distributed_replicas: 0
+  koleo_distributed_loss_group_size: null
+  koleo_distributed_loss_group_data: true
+  force_weight_norm: false
+  # Continuation: local crops are already learned, so keep the local term flat
+  # (no warm-up like in Stage 1).
+  reweight_dino_local_loss: true
+  local_loss_weight_schedule:
+    start: 1.0
+    peak: 1.0
+    end: 1.0
+    warmup_epochs: 0
+
+ibot:
+  loss_weight: 1
+  mask_sample_probability: 0.5
+  mask_ratio_min_max:
+    - 0.2
+    - 0.75
+  mask_random_circular_shift: false
+  force_masking_even_with_zero_weight: False
+  separate_head: true
+  head_n_prototypes: 65536
+  head_bottleneck_dim: 256
+  head_norm_last_layer: false
+  head_nlayers: 3
+  head_hidden_dim: 2048
+
+gram:
+  use_loss: true              # <-- THE Stage-2 switch
+  compute_stats: false        # set true to also log masked/unmasked gram loss (extra memory)
+  loss_weight: 1.0            # ignored while loss_weight_schedule is set
+  ema_teacher: false          # separate FROZEN gram teacher (paper-faithful)
+  ckpt: null                  # >>> set to your Stage-1 teacher .pth (or via CLI) <<<
+  it_load_ema_teacher: -1     # -1: do NOT overwrite the gram teacher from EMA (stays frozen at ckpt)
+  rep_update: false           # frozen anchor; set true to refresh from EMA a few times (see below)
+  update_frequency: 10000     # only used if rep_update: true
+  it_first_update: 0          # only used if rep_update: true
+  max_updates: 3              # only used if rep_update: true
+  normalized: true            # L2-normalize features before the Gram matrix
+  img_level: true             # per-image Gram (B,N,N). Keep true for 3D -- batch-level is huge.
+  remove_neg: false
+  remove_only_teacher_neg: false
+  tokens_used: all
+  global_teacher_resize_method: bicubic   # how gram-teacher patches are downsampled to the student grid
+  global_teacher_resize_antialias: false
+  # Ramp the Gram weight in over the first few epochs, then hold.
+  # Tunable: 1.0-2.0 is reasonable; lower it if global (CLS) metrics regress.
+  loss_weight_schedule:
+    start: 0.0
+    peak: 2.0
+    end: 2.0
+    warmup_epochs: 5
+
+train:
+  batch_size_per_gpu: 16      # lowered: 3 backbones + larger gram-teacher crops. Raise if it fits.
+  gradient_accumulation_steps: 1
+  dataset_path: ${oc.env:DATA_ROOT,./data}/ssl_train_all_resampled.json
+  data_config: null
+  output_dir: ./work_dir/gram_anchor
+  saveckp_freq: 20
+  seed: 0
+  num_workers: 32
+  OFFICIAL_EPOCH_LENGTH: 1000
+  monitor_gradient_norm: true
+  chunk_schedule: []
+  use_teacher_head: true
+  learn_from_teacher_tokens: false
+  centering: "sinkhorn_knopp"
+  checkpointing: false
+  checkpointing_full: false
+  compile: false
+  cudagraphs: false
+  sharded_eval_checkpoint: false
+  cache_dataset: true
+  data_min_axis_size: 24
+  cache_dir: null
+
+student:
+  arch: vit3d_large           # MUST match Stage 1
+  patch_size: 16
+  patch_size_d: 16
+  drop_path_rate: 0.3
+  layerscale: 1.0e-05
+  # >>> Point this at your Stage-1 teacher .pth (or override on the CLI). <<<
+  pretrained_weights: ""
+  resume_from_teacher_chkpt: ""   # e.g. ./work_dir/<stage1>/checkpoint_<ITER>.pth
+  ffn_layer: swiglu64
+  ffn_ratio: 4.0
+  qkv_bias: true
+  proj_bias: true
+  ffn_bias: true
+  norm_layer: "layernorm"
+  n_storage_tokens: 0
+  mask_k_bias: false
+  untie_cls_and_patch_norms: false
+  untie_global_and_local_cls_norm: false
+  in_chans: 1
+  pos_embed_type: rope
+  pos_embed_rope_base: 100.0
+  pos_embed_rope_min_period: null
+  pos_embed_rope_max_period: null
+  pos_embed_rope_normalize_coords: separate
+  pos_embed_rope_shift_coords: null
+  pos_embed_rope_jitter_coords: null
+  pos_embed_rope_rescale_coords: null
+  pos_embed_rope_dtype: bf16
+  fp8_enabled: False
+  fp8_filter: "blocks"
+
+teacher:
+  # All null -> driven by the schedules:* block below (schedules v2).
+  momentum_teacher: null
+  final_momentum_teacher: null
+  warmup_teacher_temp: null
+  teacher_temp: null
+  warmup_teacher_temp_epochs: null
+  in_chans: 1
+
+distillation:
+  enabled: false
+  full_cfg_path: ""
+  checkpoint_path: ""
+
+multidistillation:
+  enabled: false
+
+hrft:
+  enabled: false
+  checkpoint_path: ""
+
+optim:
+  epochs: 50                  # Gram phase length (50k iters). Short continuation; tunable.
+  optimizer: adamw
+  weight_decay: null
+  weight_decay_end: null
+  lr: null
+  warmup_epochs: null
+  min_lr: null
+  schedule_trunc_extra: null
+  clip_grad: 3.0
+  freeze_last_layer_epochs: 0 # no re-freeze when continuing
+  scaling_rule: sqrt_wrt_1024 # cosmetic: LR scaling is disabled in train.py (v2 path)
+  patch_embed_lr_mult: 0.2
+  dino_head_wd_multiplier: 1.0
+  layerwise_decay: 0.9
+  multi_tensor_optim: true
+  dump_fsdp_weights_path: ""
+  adamw_beta1: 0.9
+  adamw_beta2: 0.999
+
+crops:
+  # Kept identical to Stage 1 (MONAI/JSON 3D pipeline, DataAugmentationDINO3d).
+  local_crops_number: 8
+  global_crops_scale:
+    - 0.05
+    - 0.5
+  local_crops_scale:
+    - 0.001
+    - 0.05
+  global_crops_size: 96       # student global crop (unchanged from Stage 1): 96/16 = 6^3 = 216 tokens
+  local_crops_size: 48
+  # Gram-teacher crop: SAME field of view as each global crop, higher resolution.
+  # Must be divisible by patch_size (16). 144 -> 9^3 = 729 teacher tokens, downsampled
+  # to the student 6^3 grid. 192 (2x, like the paper) anchors harder but costs more memory.
+  gram_teacher_crops_size: 144
+  global_local_crop_pairs_ratios: 1.0
+  localcrops_subset_of_globalcrops: true
+  horizontal_flips: false
+  gram_teacher_no_distortions: true   # clean (un-distorted) anchor target -- paper default
+  use_3d_augmentation: true
+  global_crops_in_slice_scale:
+    - 0.48
+    - 1.0
+  global_crops_cross_slice_scale:
+    - 0.5
+    - 1.0
+  local_crops_in_slice_scale:
+    - 0.16
+    - 0.48
+  local_crops_cross_slice_scale:
+    - 0.2
+    - 0.5
+  # Must stay null under gram.ema_teacher=true (a separate gram teacher is unsupported here).
+  gram_teacher_crops_size_3d: null
+
+evaluation:
+  eval_period_iterations: 0   # set >0 to auto-dump teacher_checkpoint.pth into eval/<iter>/
+  low_freq_every: 5
+  config_files:
+    high_freq: benchmark_high_frequency.yaml
+    low_freq: benchmark_low_frequency.yaml
+
+checkpointing:
+  period: 200
+  max_to_keep: 2
+  keep_every: 10000
+
+schedules:
+  # Gentle LR: repair dense features without disturbing the converged global rep.
+  # ~10x below the Stage-1 peak (0.002). Lower further if CLS metrics regress.
+  lr:
+    start: 0
+    peak: 2.0e-04
+    end: 1.0e-06
+    warmup_epochs: 2
+    freeze_last_layer_epochs: 0
+  # Hold WD where Stage 1 ended (constant).
+  weight_decay:
+    start: 0.4
+    peak: 0.4
+    end: 0.4
+    warmup_epochs: 0
+  # Teacher temp held at its final Stage-1 value (already warmed up).
+  teacher_temp:
+    start: 0.07
+    peak: 0.07
+    end: 0.07
+    warmup_epochs: 0
+  # Higher EMA momentum -> slow, stable teacher == stable Gram anchor.
+  momentum:
+    start: 0.999
+    peak: 0.999
+    end: 0.999
+    warmup_epochs: 0

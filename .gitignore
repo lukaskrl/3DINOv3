@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Virtual environments. Leading slash = repo root only: an unanchored `env/`
+# would also match the dinov3/env/ package.
+/env/
+/env_nnunet/
+/venv/
+/.venv/
+
+# Run outputs, checkpoints, caches
+/work_dir/
+/outputs/
+/wandb/
+*.pth
+*.pt
+
+# Local data (never commit datasets or derived subject-level tables).
+# Anchored for the same reason as above: dinov3/data/ is source code.
+/data/
+*.nii
+*.nii.gz
+*.npy
+dinov3/eval/medical/age_regression/oasis_data.csv
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store

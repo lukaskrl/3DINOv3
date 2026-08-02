@@ -1,0 +1,328 @@
+# =============================================================================
+# Stage 3: HIGH-RESOLUTION ADAPTATION
+# =============================================================================
+# >>> UNTESTED IN 3D. This config is a translation of the 2D recipe
+# >>> (dinov3/configs/train/dinov3_vit7b16_high_res_adapt.yaml) onto the 3D
+# >>> knobs. It has NOT been run on this codebase -- treat it as a starting
+# >>> template, not a reproduction. See "Before you trust this" below.
+#
+# Stage 1 and 2 train the student at 96^3 (6^3 = 216 patch tokens). Downstream
+# segmentation runs at much larger ROIs, so the backbone has to keep working at
+# input sizes it never saw. This stage is a SHORT continuation at a larger crop
+# size with a low, nearly-constant LR: enough to move the model to the new
+# resolution, not enough to relearn its features.
+#
+# What actually drives it: `crops.global_crops_size` (+ the local/gram sizes) and
+# resuming from a Stage-2 teacher. There is a `hrft` block in the default config,
+# but NOTHING in this codebase reads it -- it is an inert upstream leftover. Do not
+# expect setting hrft.enabled to change anything.
+#
+# Cost: attention is O(tokens^2) and 3D token counts grow with the CUBE of the
+# crop size:
+#     96^3  ->  6^3  =   216 tokens   (Stage 1/2)
+#    128^3  ->  8^3  =   512 tokens   (2.4x  <- this config's default)
+#    160^3  -> 10^3  = 1000 tokens    (4.6x)
+#    192^3  -> 12^3  = 1728 tokens    (8.0x)
+# 128 is the conservative first step. Raise only after confirming it fits; the
+# batch size below is already cut 6x from Stage 1 to pay for it.
+#
+# Prerequisites:
+#   A Stage-2 (gram-anchored) *teacher* checkpoint .pth. Point BOTH at it:
+#     - student.resume_from_teacher_chkpt  -> student + EMA teacher
+#     - gram.ckpt                          -> frozen Gram teacher (kept on through
+#       this stage, as in the paper, so dense features do not re-drift while the
+#       resolution changes)
+#
+# Launch:
+#   python tools/run.py pretrain --config dinov3/configs/ssl_highres_adapt.yaml \
+#       --out work_dir/highres_adapt --gpus 0,1 -- \
+#       student.resume_from_teacher_chkpt=<PATH/TO/STAGE2>/checkpoint_<ITER>.pth \
+#       gram.ckpt=<PATH/TO/STAGE2>/checkpoint_<ITER>.pth
+#
+# Before you trust this, verify in a short run:
+#   1. RoPE extrapolates to the new grid. The 3D backbone uses rope position
+#      encoding (student.pos_embed_type: rope), which is resolution-agnostic by
+#      construction -- but confirm the loss does not spike at step 0, which is
+#      what a broken position encoding looks like.
+#   2. The Gram teacher crop (gram_teacher_crops_size) still divides the patch
+#      size and still exceeds the student crop.
+#   3. Memory at the target crop size BEFORE committing to a long run.
+#   4. That a downstream probe at the new resolution actually improves. If it does
+#      not, the resolution change is not paying for itself and this stage can be
+#      skipped -- it is the most optional of the four.
+# =============================================================================
+
+MODEL:
+  META_ARCHITECTURE: SSLMetaArch
+  DEVICE: cuda
+  WEIGHTS: ""
+  DTYPE: float32
+
+compute_precision:
+  param_dtype: bf16
+  reduce_dtype: fp32
+  sharding_strategy: SHARD_GRAD_OP
+
+wandb:
+  enabled: true
+  project: 3Ddinov3
+  entity: null
+  name: null              # null -> derived from train.output_dir basename
+  tags: []
+  mode: online
+
+# Heads are unchanged from Stage 1/2 -- this stage adapts the backbone, not the
+# objective. Keeping prototype counts identical also means a Stage-2 checkpoint
+# loads without shape mismatches.
+dino:
+  loss_weight: 1.0
+  global_ignore_diagonal: true
+  head_n_prototypes: 8192
+  head_bottleneck_dim: 256
+  head_norm_last_layer: true
+  head_nlayers: 3
+  head_hidden_dim: 2048
+  student_temp: 0.1
+  center_momentum: 0.9
+  koleo_loss_weight: 0.1
+  koleo_loss_distributed: true
+  koleo_topk: 1
+  koleo_distributed_replicas: 0
+  koleo_distributed_loss_group_size: null
+  koleo_distributed_loss_group_data: true
+  force_weight_norm: false
+  # No local-loss warmup: the model is already converged, this is a short adaptation.
+  reweight_dino_local_loss: false
+
+ibot:
+  loss_weight: 1
+  mask_sample_probability: 0.5
+  mask_ratio_min_max:
+    - 0.2
+    - 0.75
+  mask_random_circular_shift: false
+  force_masking_even_with_zero_weight: False
+  separate_head: true
+  head_n_prototypes: 8192
+  head_bottleneck_dim: 256
+  head_norm_last_layer: false
+  head_nlayers: 3
+  head_hidden_dim: 2048
+
+gram:
+  use_loss: true              # keep anchoring while the resolution moves
+  compute_stats: false
+  loss_weight: 1.0
+  ema_teacher: false          # separate FROZEN gram teacher, as in Stage 2
+  ckpt: null                  # >>> set to your Stage-2 teacher .pth (or via CLI) <<<
+  it_load_ema_teacher: -1     # never overwrite the gram teacher from EMA
+  rep_update: false
+  update_frequency: 10000
+  it_first_update: 0
+  max_updates: 3
+  normalized: true
+  img_level: true             # per-image Gram; batch-level is prohibitive in 3D
+  remove_neg: false
+  remove_only_teacher_neg: false
+  tokens_used: all
+  global_teacher_resize_method: bicubic
+  global_teacher_resize_antialias: false
+  # Constant weight -- no ramp, the anchor is already in place from Stage 2.
+  loss_weight_schedule:
+    start: 2.0
+    peak: 2.0
+    end: 2.0
+    warmup_epochs: 0
+
+train:
+  # 8 vs Stage 1's 48: 2.4x the tokens per sample, plus three backbones resident.
+  # Raise only after measuring peak memory at your crop size.
+  batch_size_per_gpu: 8
+  gradient_accumulation_steps: 1
+  dataset_path: ${oc.env:DATA_ROOT,./data}/ssl_train_all_resampled.json
+  data_config: null
+  output_dir: ./work_dir/highres_adapt
+  saveckp_freq: 20
+  seed: 0
+  num_workers: 16
+  prefetch_factor: 6
+  OFFICIAL_EPOCH_LENGTH: 1000
+  monitor_gradient_norm: true
+  chunk_schedule: []
+  use_teacher_head: true
+  learn_from_teacher_tokens: false
+  centering: "sinkhorn_knopp"
+  checkpointing: true         # activation checkpointing: trades compute for the memory
+  checkpointing_full: false   # the larger crops need
+  compile: false
+  cudagraphs: false
+  sharded_eval_checkpoint: false
+  cache_dataset: true
+  # Raised with the crop size: a volume smaller than the crop cannot be sampled.
+  data_min_axis_size: 32
+  cache_dir: null
+  sampling_mode: balanced_sqrt
+  sampling_group_key: dataset
+  sampling_modality_map:
+    "^PT": brain_mri
+    "^0": body_ct
+    artillery: body_ct
+    mrnet: body_mri
+    acdc: body_mri
+    chaos_mri: body_mri
+    amos_mri: body_mri
+    prostatex: body_mri
+    spade_pet: pet_ct
+    spade_ct: pet_ct
+
+student:
+  arch: vit3d_large
+  patch_size: 16
+  patch_size_d: 16
+  drop_path_rate: 0.3
+  layerscale: 1.0e-05
+  pretrained_weights: ""
+  ffn_layer: swiglu64
+  ffn_ratio: 4.0
+  resume_from_teacher_chkpt: ""   # >>> set to your Stage-2 teacher .pth <<<
+  qkv_bias: true
+  proj_bias: true
+  ffn_bias: true
+  norm_layer: "layernorm"
+  n_storage_tokens: 0
+  mask_k_bias: false
+  untie_cls_and_patch_norms: false
+  untie_global_and_local_cls_norm: false
+  in_chans: 1
+  # RoPE is what makes this stage possible at all: it is defined on continuous
+  # coordinates, so a larger token grid needs no interpolation of learned tables.
+  pos_embed_type: rope
+  pos_embed_rope_base: 100.0
+  pos_embed_rope_min_period: null
+  pos_embed_rope_max_period: null
+  pos_embed_rope_normalize_coords: separate
+  pos_embed_rope_shift_coords: null
+  pos_embed_rope_jitter_coords: null
+  pos_embed_rope_rescale_coords: null
+  pos_embed_rope_dtype: bf16
+  fp8_enabled: False
+  fp8_filter: "blocks"
+
+teacher:
+  momentum_teacher: null
+  final_momentum_teacher: null
+  warmup_teacher_temp: null
+  teacher_temp: null
+  warmup_teacher_temp_epochs: null
+  in_chans: 1
+
+distillation:
+  enabled: false
+  full_cfg_path: ""
+  checkpoint_path: ""
+
+multidistillation:
+  enabled: false
+
+hrft:
+  # Inert in this codebase (nothing reads it). The resolution change is driven by
+  # crops.global_crops_size below.
+  enabled: false
+  checkpoint_path: ""
+
+optim:
+  epochs: 20                  # short adaptation, not a training run
+  optimizer: adamw
+  weight_decay: null
+  weight_decay_end: null
+  lr: null
+  warmup_epochs: null
+  min_lr: null
+  schedule_trunc_extra: null
+  clip_grad: 3.0
+  freeze_last_layer_epochs: 0
+  scaling_rule: sqrt_wrt_1024
+  patch_embed_lr_mult: 0.2
+  dino_head_wd_multiplier: 1.0
+  layerwise_decay: 0.9
+  multi_tensor_optim: true
+  dump_fsdp_weights_path: ""
+  adamw_beta1: 0.9
+  adamw_beta2: 0.999
+
+crops:
+  local_crops_number: 8
+  global_crops_scale:
+    - 0.05
+    - 0.5
+  local_crops_scale:
+    - 0.001
+    - 0.05
+  # THE change of this stage. Must be divisible by patch_size (16).
+  #   128 -> 8^3  =  512 tokens   (default; 2.4x Stage 1)
+  #   160 -> 10^3 = 1000 tokens   (raise only after a memory check)
+  global_crops_size: 128
+  local_crops_size: 64
+  # Gram teacher stays above the student, as in Stage 2 (128 -> 192 keeps the 1.5x ratio).
+  gram_teacher_crops_size: 192
+  global_local_crop_pairs_ratios: 1.0
+  localcrops_subset_of_globalcrops: true
+  horizontal_flips: false
+  gram_teacher_no_distortions: true
+  use_3d_augmentation: true
+  global_crops_in_slice_scale:
+    - 0.48
+    - 1.0
+  global_crops_cross_slice_scale:
+    - 0.5
+    - 1.0
+  local_crops_in_slice_scale:
+    - 0.16
+    - 0.48
+  local_crops_cross_slice_scale:
+    - 0.2
+    - 0.5
+
+evaluation:
+  eval_period_iterations: 5000   # short run -> dump teachers more often
+  low_freq_every: 5
+  config_files:
+    high_freq: benchmark_high_frequency.yaml
+    low_freq: benchmark_low_frequency.yaml
+  run_probe: true
+  probe_label_free: true
+  probe_datalist: ${oc.env:DATA_ROOT,./data}/ssl_train_all_resampled.json
+  probe_n_max: 512
+  probe_bs: 4                    # halved: probe volumes are larger at this stage
+
+checkpointing:
+  period: 200
+  max_to_keep: 2
+  keep_every: 10000
+
+# Low, nearly-flat LR with a short cosine tail: adapt to the new resolution without
+# undoing Stage 1/2. Teacher temp and momentum are held constant for the same reason
+# (mirrors the 2D high-res-adapt schedule).
+schedules:
+  lr:
+    start: 0
+    peak: 1.0e-05
+    end: 1.0e-06
+    warmup_epochs: 1
+    freeze_last_layer_epochs: 0
+    cosine_epochs: 10
+  weight_decay:
+    start: 0.4
+    peak: 0.4
+    end: 0.4
+    warmup_epochs: 0
+  teacher_temp:
+    start: 0.07
+    peak: 0.07
+    end: 0.07
+    warmup_epochs: 0
+  momentum:
+    start: 0.999
+    peak: 0.999
+    end: 0.999
+    warmup_epochs: 0
