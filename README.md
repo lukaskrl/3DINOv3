@@ -105,12 +105,6 @@ python tools/run.py pretrain --config dinov3/configs/ssl_gram_anchor.yaml \
     gram.ckpt=work_dir/pretrain/checkpoint_299999.pth
 ```
 
-| Stage | Config | Status |
-|---|---|---|
-| 1. Pretrain | `ssl_pretrain.yaml` | validated |
-| 2. Gram anchoring | `ssl_gram_anchor.yaml` | validated |
-| 3. High-res adaptation | `ssl_highres_adapt.yaml` | untested in 3D |
-| 4. Distillation | `ssl_distillation.yaml` | untested in 3D |
 
 Stages 1 and 2 are the ones behind the results below. Give every stage a fresh
 `--out`, or the checkpointer resumes the previous run instead of starting the new
