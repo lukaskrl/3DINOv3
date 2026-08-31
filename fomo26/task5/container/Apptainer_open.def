@@ -1,0 +1,66 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+
+%files
+    # staged by package.py -- NOT the live source trees. Copying fomo26/ directly
+    # once pulled in a sibling task's 5 GB of checkpoints (12 GB image instead of
+    # 7.6 GB). Paths are PER-TASK: a shared build/model already leaked Task 1's
+    # fold weights into Task 3's image.
+    build/task5_open/app/fomo26    /app/fomo26
+    build/task5_open/app/dinov3    /app/dinov3
+    build/task5_open/model         /app/model
+
+%post
+    # deepbet is load-bearing here, not optional: the canonical frame is placed on
+    # its brain mask, and the hand-rolled threshold fallback produced brain volumes
+    # from 355 to 5177 mL on this cohort. Its weights ship inside the wheel
+    # (17 MB), so nothing is downloaded at run time -- which is the reason it was
+    # chosen over SynthStrip/HD-BET/ROBEX/BET, all of which the challenge FAQ
+    # equally permits. fill-voids / connected-components-3d / fastremap are its
+    # (undeclared) runtime dependencies.
+    #
+    # scikit-learn IS needed at inference here, unlike Task 3: the fitted member is
+    # a sklearn Pipeline (StandardScaler + LogisticRegression) loaded with joblib.
+    # Pin it to the version that fitted the model -- an unpickle across a major
+    # sklearn version is exactly the failure that loads cleanly and predicts
+    # nonsense.
+    #
+    # These pins MUST track the repo venv, which is what pickles the bundle. They
+    # went stale once already: the venv moved to sklearn 1.7.2 / joblib 1.5.3 /
+    # scipy 1.15.3 while this file still said 1.5.1 / 1.4.2 / 1.13.1, and the
+    # first container build duly emitted three InconsistentVersionWarnings.
+    # Re-check with:  ./env/bin/python -c "import sklearn, joblib, scipy, numpy,
+    # nibabel; print(sklearn.__version__, joblib.__version__, scipy.__version__,
+    # numpy.__version__, nibabel.__version__)"
+    pip install --no-cache-dir --root-user-action=ignore \
+        nibabel==5.4.0 \
+        scipy==1.15.3 \
+        scikit-learn==1.7.2 \
+        joblib==1.5.3 \
+        deepbet==1.0.2 \
+        fill-voids==2.1.2 \
+        connected-components-3d==4.0.0 \
+        fastremap==1.20.0 \
+        SimpleITK==2.3.1 \
+        "monai==1.3.2" \
+        omegaconf==2.3.0 \
+        einops==0.8.0 \
+        termcolor==2.4.0 \
+        tqdm==4.66.4 \
+        pyyaml==6.0.1 \
+        charset-normalizer==3.3.2
+    # entrypoint must live at /app/predict.py (challenge requirement)
+    ln -sf /app/fomo26/task5/predict.py /app/predict.py
+    chmod +x /app/fomo26/task5/predict.py
+
+%environment
+    export PYTHONPATH=/app:$PYTHONPATH
+    export FOMO_MODEL_DIR=/app/model
+    export OMP_NUM_THREADS=8
+
+%runscript
+    exec python /app/predict.py "$@"
+
+%labels
+    Challenge FOMO26
+    Task 5-polymicrogyria-classification-OPEN

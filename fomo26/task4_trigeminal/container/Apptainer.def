@@ -1,0 +1,52 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+
+%files
+    # Staged by package.py -- NOT the live source trees. Paths resolve against the
+    # BUILD WORKING DIRECTORY (repo root), not against this file, and %files copies
+    # whole DIRECTORIES: a bare `build/model` would pick up the repo-root build/,
+    # which belongs to another task and would build, run and score WRONGLY.
+    fomo26/task4_trigeminal/container/build/app/fomo26   /app/fomo26
+    fomo26/task4_trigeminal/container/build/app/dinov3   /app/dinov3
+    fomo26/task4_trigeminal/container/build/model        /app/model
+
+%post
+    # Traced from a FULL inference run (predict -> backbone -> dinov3.configs ->
+    # dinov3.logging), not from importing the module: `load_backbone` is imported
+    # INSIDE `build_predictor`, so a plain import never touches the dinov3 chain and
+    # under-reports. Tasks 1 and 2 both shipped a first build that died on a missing
+    # termcolor for exactly that reason; this is their proven list.
+    #
+    # monai is on the path here (unlike Task 2, where it was insurance): Task 4's
+    # loss comes from monai.losses, and model.py imports it at module scope.
+    #
+    # wandb is deliberately ABSENT: dinov3.logging imports it lazily and the chain is
+    # verified to import cleanly without it. A submission container should not carry a
+    # telemetry client it cannot and must not use.
+    pip install --no-cache-dir --root-user-action=ignore \
+        nibabel==5.2.1 \
+        SimpleITK==2.3.1 \
+        "monai==1.3.2" \
+        scipy==1.13.1 \
+        scikit-learn==1.5.1 \
+        omegaconf==2.3.0 \
+        einops==0.8.0 \
+        termcolor==2.4.0 \
+        tqdm==4.66.4 \
+        pyyaml==6.0.1 \
+        charset-normalizer==3.3.2
+    # entrypoint must live at /app/predict.py (challenge requirement)
+    ln -sf /app/fomo26/task4_trigeminal/predict.py /app/predict.py
+    chmod +x /app/fomo26/task4_trigeminal/predict.py
+
+%environment
+    export PYTHONPATH=/app:$PYTHONPATH
+    export FOMO_MODEL_DIR=/app/model
+    export OMP_NUM_THREADS=8
+
+%runscript
+    exec python /app/predict.py "$@"
+
+%labels
+    Challenge FOMO26
+    Task 4-trigeminal-segmentation

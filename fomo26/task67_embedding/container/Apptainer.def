@@ -1,0 +1,57 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+
+%files
+    # staged by package.py -- NOT the live source trees. `%files` copies whole
+    # directories, and copying fomo26/ directly once shipped a sibling task's
+    # checkpoints (7.6 GB image -> 12 GB, silently). Paths are PER-TASK because a
+    # shared build/model has already leaked one task's weights into another's image.
+    build/task67/app/fomo26    /app/fomo26
+    build/task67/app/dinov3    /app/dinov3
+    build/task67/model         /app/model
+
+%post
+    # deepbet locates the brain so the fixed box can be centred on it. It is NOT
+    # used to strip: task 5 measured that zeroing outside the mask costs the
+    # backbone 0.024 AUROC, because it was pretrained on intact heads. Its weights
+    # ship inside the wheel (17 MB), so the container downloads nothing at run
+    # time -- the reason it was chosen over SynthStrip/HD-BET/ROBEX/BET, which the
+    # challenge FAQ equally permits. fill-voids / connected-components-3d /
+    # fastremap are its undeclared runtime dependencies.
+    #
+    # NO scikit-learn and NO joblib here, unlike task 5: the only fitted object is
+    # an unsupervised whitening transform stored as plain float32 arrays in an
+    # .npz, so there is no pickle to go stale across a library version.
+    #
+    # These pins track the repo venv, which produced the bundle. Re-check with:
+    #   ./env/bin/python -c "import importlib.metadata as m; print(*[f'{p}=={m.version(p)}'
+    #     for p in ('numpy','scipy','nibabel','monai','omegaconf','einops')])"
+    pip install --no-cache-dir --root-user-action=ignore \
+        "numpy<3" \
+        scipy==1.15.3 \
+        nibabel==5.4.0 \
+        deepbet==1.0.2 \
+        fill-voids==2.1.2 \
+        connected-components-3d==4.0.0 \
+        fastremap==1.20.0 \
+        omegaconf==2.3.0 \
+        einops==0.8.2 \
+        termcolor==2.4.0 \
+        tqdm==4.66.4 \
+        pyyaml==6.0.1 \
+        charset-normalizer==3.3.2
+    # entrypoint must live at /app/predict.py (challenge requirement)
+    ln -sf /app/fomo26/task67_embedding/predict.py /app/predict.py
+    chmod +x /app/fomo26/task67_embedding/predict.py
+
+%environment
+    export PYTHONPATH=/app:$PYTHONPATH
+    export FOMO_MODEL_DIR=/app/model
+    export OMP_NUM_THREADS=8
+
+%runscript
+    exec python /app/predict.py "$@"
+
+%labels
+    Challenge FOMO26
+    Task 6-and-7-linear-probing-embeddings
